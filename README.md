@@ -41,6 +41,27 @@ may arguably be safer.  But keeping your swap files across reboots means you
 spend less time waiting for swap files that you also needed the last time you
 used your computer.
 
+Testing
+-------
+
+Unit tests are provided using the [Check](https://libcheck.github.io/check/)
+framework across 4 test suites (61 tests total):
+
+- `tests/test_swaps.c` (`swaps.c`): 13 tests covering swapfile validation, `/proc/swaps` parsing, caching, retirement, and retirable selection.
+- `tests/test_state.c` (`state.c`): 16 tests covering the state machine, timer, and adaptive cooldown.
+- `tests/test_memory.c` (`memory.c`): 15 tests covering `/proc/meminfo` parsing, elasticity, target calculation, and config setters.
+- `tests/test_opts.c` (`opts.c`): 17 tests covering config items, `read_config`, and `read_cmdline`.
+
+Install `libcheck-dev` (after running `./configure`) and build/run:
+
+```bash
+for t in test_swaps test_state test_memory test_opts; do
+  gcc -g -O2 -I. -Isrc -DVARPREFIX='"/var"' -DETCPREFIX='"/etc"' \
+    $(pkg-config --cflags check) "tests/$t.c" -o "tests/$t" \
+    $(pkg-config --libs check) -lm && "./tests/$t"
+done
+```
+
 What it does for you
 --------------------
 
