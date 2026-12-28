@@ -30,10 +30,14 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
 void log_start(const char myname[]);
 
 /// Stop logging, e.g. because storage containing log name goes out of scope
-void log_close();
+void log_close(void);
 
 /// Log formatted message to log, or stdout/sterr as appropriate
-void logm(int priority, const char fmt[], ...);
+void logm(int priority, const char fmt[], ...)
+#ifdef __GNUC__
+  __attribute__((format(printf, 2, 3)))
+#endif
+;
 
 /// Log message with given errno (or ignore error number if it is zero)
 void log_perr(int priority, const char msg[], int fault_errno);

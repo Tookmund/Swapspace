@@ -44,7 +44,7 @@ void log_start(const char myname[])
 
 
 /// Stop logging, e.g. because storage containing log name goes out of scope
-void log_close()
+void log_close(void)
 {
   closelog();
   logging = false;

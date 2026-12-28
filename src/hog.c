@@ -19,6 +19,7 @@ along with swapspace; if not, write to the Free Software
 Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA
 */
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,7 +41,12 @@ void gimme(unsigned long megs)
   static char *ptr = NULL;
   static size_t oldsize = 0;
   
-  const size_t bytes = megs*1024*1024;
+  if (megs > SIZE_MAX / (1024UL * 1024UL))
+  {
+    fprintf(stderr, "Requested size too large: %lu MB\n", megs);
+    exit(EXIT_FAILURE);
+  }
+  const size_t bytes = (size_t)megs * 1024 * 1024;
 
   printf("Allocating %lu MB: ", megs);
   fflush(NULL);

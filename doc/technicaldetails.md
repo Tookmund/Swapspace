@@ -34,7 +34,7 @@ much swap space, the program may come straight back to this state.
 
 Diet - a recent allocation attempt has run into resource limits, e.g. because
 the filesystem used for swap files was full.  No more swapspace can be allocated
-but excess files can be freed up very rapidly.  Afer timeout, reverts to steady.
+but excess files can be freed up very rapidly.  After timeout, reverts to steady.
 
 State information can be queried by sending the program the SIGUSR1 signal (see
 "man 7 signal" to get the number for your architecture) which will cause it to

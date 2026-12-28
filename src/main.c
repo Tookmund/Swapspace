@@ -36,7 +36,6 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
 #include <sys/types.h>
 
 #include <fcntl.h>
-#include <unistd.h>
 
 #include "config.h"
 #include "log.h"
@@ -51,7 +50,7 @@ char localbuf[16384];
 time_t runclock = 0;
 
 /// Have we received a kill/HUP/power signal?
-static volatile bool stop = false;
+static volatile sig_atomic_t stop = 0;
 
 static char pidfile[PATH_MAX] = "/var/run/swapspace.pid";
 static bool make_pidfile = false;
@@ -119,7 +118,8 @@ static bool writepid(pid_t pid)
 {
   snprintf(localbuf, sizeof(localbuf), "%d\n", pid);
   const size_t len = strlen(localbuf);
-  if (unlikely(write(pidfd, localbuf, len) < len))
+  const ssize_t n = write(pidfd, localbuf, len);
+  if (unlikely(n < 0 || (size_t)n < len))
   {
     log_perr_str(LOG_ERR, "Could not write pidfile", pidfile, errno);
     return false;
@@ -137,7 +137,7 @@ static bool startpidfile(void)
 {
   assert(pidfd == -1);
   if (!make_pidfile) return true;
-  pidfd = open(pidfile, O_WRONLY|O_CREAT|O_EXCL, O_WRONLY);
+  pidfd = open(pidfile, O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, 0644);
   if (unlikely(pidfd == -1))
   {
     if (errno == EEXIST)
@@ -162,7 +162,7 @@ static bool startpidfile(void)
  */
 static void sighand_exit(int sig)
 {
-  stop = true;
+  stop = 1;
 }
 
 
@@ -190,22 +190,22 @@ static pid_t daemonize(void)
 
 
 /// Was a dump of statistics requested?
-static volatile bool print_status=false;
+static volatile sig_atomic_t print_status = 0;
 
 /// Was an immediate adjustment requested?
-static volatile bool adjust_swap=false;
+static volatile sig_atomic_t adjust_swap = 0;
 
 
 /// Signal handler that requests generation of a status report to stdout
 static void sighand_status(int sig)
 {
-  print_status = true;
+  print_status = 1;
 }
 
 /// Signal handler that initiates immediate swapspace adjustment
 static void sighand_diet(int sig)
 {
-  adjust_swap = true;
+  adjust_swap = 1;
 }
 
 
@@ -227,13 +227,11 @@ static void install_sigs(void)
   signal(SIGXFSZ, SIG_IGN);
 #endif
 
-  // Install exit handler.  These may not be repeatable, i.e. if the same signal
-  // comes in again, we will probably just be terminated.  But that's not
-  // unreasonable, come to think of it.
-  signal(SIGTERM, sighand_exit);
-  signal(SIGHUP, sighand_exit);
+  // Install exit handler.
+  install_sighandler(SIGTERM, sighand_exit);
+  install_sighandler(SIGHUP, sighand_exit);
 #ifdef SIGPWR
-  signal(SIGPWR, sighand_exit);
+  install_sighandler(SIGPWR, sighand_exit);
 #endif
 
   // These handlers must be repeatable.
@@ -329,11 +327,23 @@ int main(int argc, char *argv[])
        * from the parent, not the child process so that we're sure that the
        * pidfile is in a stable state when the parent exits.
        */
-      lseek(pidfd, 0, SEEK_SET);
 #ifndef NO_CONFIG
       if (verbose) logm(LOG_DEBUG, "got process id %d", pid);
 #endif
-      return writepid(pid) ? EXIT_SUCCESS : EXIT_FAILURE;
+      if (make_pidfile)
+      {
+        lseek(pidfd, 0, SEEK_SET);
+        if (ftruncate(pidfd, 0) < 0)
+        {
+          log_perr_str(LOG_ERR, "Could not truncate pidfile", pidfile, errno);
+          close(pidfd);
+          return EXIT_FAILURE;
+        }
+        const bool ok = writepid(pid);
+        close(pidfd);
+        return ok ? EXIT_SUCCESS : EXIT_FAILURE;
+      }
+      return EXIT_SUCCESS;
     }
   }
 
@@ -341,8 +351,19 @@ int main(int argc, char *argv[])
 
   if (godaemon)
   {
-    close(STDERR_FILENO);
-    close(STDOUT_FILENO);
+    const int devnull = open("/dev/null", O_RDWR);
+    if (likely(devnull >= 0))
+    {
+      dup2(devnull, STDIN_FILENO);
+      dup2(devnull, STDOUT_FILENO);
+      dup2(devnull, STDERR_FILENO);
+      if (devnull > STDERR_FILENO) close(devnull);
+    }
+    else
+    {
+      close(STDERR_FILENO);
+      close(STDOUT_FILENO);
+    }
 
     // From here on std output is pointless in daemon mode.  Use syslog instead.
     log_start(argv[0]);
@@ -351,8 +372,8 @@ int main(int argc, char *argv[])
   // Central loop
   for (++runclock; !stop; ++runclock)
   {
-    if (unlikely(print_status))		print_status = false,	dump_stats();
-    else if (unlikely(adjust_swap))	adjust_swap = false,	request_diet();
+    if (unlikely(print_status))		print_status = 0,	dump_stats();
+    else if (unlikely(adjust_swap))	adjust_swap = 0,	request_diet();
     else 			        handle_requirements();
 
     sleep(1);

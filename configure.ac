@@ -47,20 +47,18 @@ AC_CHECK_FUNC([posix_fallocate],[
 AC_ARG_ENABLE([noconfig],[
 		AS_HELP_STRING([--enable-noconfig],
 		[Enable ultra-lightweight unconfigurable version]
-		)],
-		[
+		)])
+AS_IF([test "x$enable_noconfig" = "xyes"], [
 		AC_DEFINE([NO_CONFIG],[],[Ultra-lightweight unconfigurable version])
-		],
-		[])
+		])
 
 AC_ARG_ENABLE([nodebug],[
 		AS_HELP_STRING([--enable-nodebug],
-		[Disable assertions and consistancy checking]
-		)],
-		[
-		AC_DEFINE([NO_DEBUG],[],[Disable assertions and consistancy checking])
-		],
-		[])
+		[Disable assertions and consistency checking]
+		)])
+AS_IF([test "x$enable_nodebug" = "xyes"], [
+		AC_DEFINE([NO_DEBUG],[],[Disable assertions and consistency checking])
+		])
 
 AC_CONFIG_FILES([Makefile
                  src/Makefile])

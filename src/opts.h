@@ -31,6 +31,11 @@ bool configure(int argc, char *argv[]);
 /** If the condition is met, prints error message to stderr and returns false.
  */
 #define CHECK_CONFIG_ERR(EXPR) \
-  if(EXPR)return fputs("Configuration error: " #EXPR "\n",stderr),false
+  do { \
+    if (EXPR) { \
+      fputs("Configuration error: " #EXPR "\n", stderr); \
+      return false; \
+    } \
+  } while (0)
 
 #endif

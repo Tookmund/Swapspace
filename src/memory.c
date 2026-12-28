@@ -50,9 +50,6 @@ static int buffer_elasticity=30;
 /// Configuration item: what percentage of cache space do we consider "free"?
 static int cache_elasticity=80;
 
-// Track whether MemAvailable is present in /proc/meminfo
-static bool kernel_mem_available = false;
-
 #ifndef NO_CONFIG
 char *set_freetarget(long long pct)
 {
@@ -82,6 +79,9 @@ char *set_cache_elasticity(long long pct)
 
 bool memory_check_config(void)
 {
+  CHECK_CONFIG_ERR(lower_freelimit < 0);
+  CHECK_CONFIG_ERR(upper_freelimit > 100);
+  CHECK_CONFIG_ERR(freetarget >= 100);
   CHECK_CONFIG_ERR(lower_freelimit > upper_freelimit);
   CHECK_CONFIG_ERR(freetarget < lower_freelimit);
   CHECK_CONFIG_ERR(freetarget > upper_freelimit);
@@ -119,7 +119,7 @@ static bool read_meminfo_item(FILE *fp, struct meminfo_item *result)
 
   char fact[20];
   const int x = sscanf(localbuf,
-      "%[^:]: %lld %19s",
+      "%199[^:]: %lld %19s",
       result->entry,
       &result->value,
       fact);
@@ -136,7 +136,7 @@ static bool read_meminfo_item(FILE *fp, struct meminfo_item *result)
 
     // In Linux 2.4, /proc/meminfo starts with a header line with leading
     // whitespace.  We accept that as a special case.
-    if (likely(isspace(localbuf[0])))
+    if (likely(isspace((unsigned char)localbuf[0])))
     {
       result->entry[0] = '\0';
       return true;
@@ -155,7 +155,7 @@ static bool read_meminfo_item(FILE *fp, struct meminfo_item *result)
   // pools of physical memory and swap space.  We'd fail to parse these lines
   // (which we're not interested in anyway) because there's a number where we
   // expect a scale factor.  Detect this and skip those lines.
-  if (isdigit(fact[0]))
+  if (isdigit((unsigned char)fact[0]))
   {
     result->entry[0] = '\0';
     result->value = 0;
@@ -178,7 +178,7 @@ static bool read_meminfo_item(FILE *fp, struct meminfo_item *result)
     if (fact[factlen-1] != 'B') break;
     // FALL-THROUGH
   case 1:
-    switch (tolower(fact[0]))
+    switch (tolower((unsigned char)fact[0]))
     {
     case 'b': scale = 1;    break;
     case 'k': scale = KILO; break;
@@ -216,6 +216,7 @@ struct memstate
 	    SwapTotal,
 	    SwapFree,
 	    Shmem;
+  bool has_mem_available;
 };
 
 
@@ -239,7 +240,7 @@ void imbibe_meminfo_entry(const struct meminfo_item *inf, struct memstate *st)
       else if (strcmp(inf->entry+3, "Free")==0)   st->MemFree = inf->value;
       else if (strcmp(inf->entry+3, "Available")==0)
       {
-        kernel_mem_available = true;
+        st->has_mem_available = true;
         st->MemAvailable = inf->value;
       }
     }
@@ -262,6 +263,7 @@ void imbibe_meminfo_entry(const struct meminfo_item *inf, struct memstate *st)
 
 static bool read_proc_meminfo(struct memstate *s)
 {
+  s->has_mem_available = false;
   FILE *fp = fopen("/proc/meminfo", "r");
   if (unlikely(!fp))
   {
@@ -354,8 +356,10 @@ static inline memsize_t space_free(const struct memstate *st)
    * Pressure") which says how much of the non-dirty part of Cache should be
    * considered in-use.
    */
-  if (kernel_mem_available) {
-    return st->MemAvailable + st->SwapFree;
+  if (st->has_mem_available) {
+    memsize_t reclaimable = st->MemAvailable - st->MemFree;
+    if (unlikely(reclaimable < 0)) reclaimable = 0;
+    return st->MemFree + (reclaimable * cache_elasticity / 100) + st->SwapFree;
   } else {
     return st->MemFree +
       st->SwapFree +
@@ -372,8 +376,10 @@ static inline memsize_t space_total(const struct memstate *st)
 
 static inline int pct_free(const struct memstate *st)
 {
+  const memsize_t total = space_total(st);
+  if (unlikely(total < 100)) return 0;
   // Phrased oddly to avoid integer overflows
-  return space_free(st)/(space_total(st)/100);
+  return space_free(st)/(total/100);
 }
 
 
@@ -456,6 +462,46 @@ memsize_t memory_target(void)
 }
 
 
+bool check_thrashing(void)
+{
+  static unsigned long prev_pswpin = 0, prev_pswpout = 0;
+  static time_t last_check = 0;
+  static bool initialized = false;
+
+  if (runclock == last_check) return false;
+  last_check = runclock;
+
+  FILE *fp = fopen("/proc/vmstat", "r");
+  if (unlikely(!fp)) return false;
+
+  unsigned long pswpin = 0, pswpout = 0;
+  while (fgets(localbuf, sizeof(localbuf), fp))
+  {
+    if (sscanf(localbuf, "pswpin %lu", &pswpin) == 1) continue;
+    if (sscanf(localbuf, "pswpout %lu", &pswpout) == 1) continue;
+  }
+  fclose(fp);
+
+  if (unlikely(!initialized))
+  {
+    prev_pswpin = pswpin;
+    prev_pswpout = pswpout;
+    initialized = true;
+    return false;
+  }
+
+  const unsigned long delta_in = pswpin - prev_pswpin;
+  const unsigned long delta_out = pswpout - prev_pswpout;
+  prev_pswpin = pswpin;
+  prev_pswpout = pswpout;
+
+  /* Thrashing: heavy swap-in with relatively low swap-out.
+   * Threshold: 100 pages (~400KB) swap-in per tick.
+   */
+  return delta_in > 100 && delta_in > delta_out;
+}
+
+
 memsize_t minimal_swapfile(void)
 {
   struct memstate st = { 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -485,7 +531,6 @@ void dump_memory(void)
 {
   struct memstate st = { 0, 0, 0, 0, 0, 0, 0, 0 };
   if (unlikely(!read_proc_meminfo(&st))) return;
-  check_memory_status();
 
   dump_memline("core", st.MemTotal, st.MemFree, st.Cached);
   dump_memline("swap", st.SwapTotal, st.SwapFree, st.SwapCached);

@@ -25,6 +25,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
 #include <assert.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -81,7 +82,9 @@ static memsize_t trunc_to_page(memsize_t n)
 /// Round n upwards to multiple of page size
 static memsize_t ext_to_page(memsize_t n)
 {
-  return trunc_to_page(n) + getpagesize()-1;
+  const memsize_t pagesize = getpagesize();
+  if (n > LLONG_MAX - (pagesize - 1)) return trunc_to_page(LLONG_MAX);
+  return trunc_to_page(n + pagesize - 1);
 }
 
 
@@ -170,12 +173,12 @@ bool to_swapdir(void)
   swappath_len = strlen(swappath);
 
   // Remove trailing slash, if any
-  if (swappath[swappath_len-1] == '/')
+  if (swappath_len > 1 && swappath[swappath_len-1] == '/')
   {
     --swappath_len;
     swappath[swappath_len] = '\0';
   }
-  for (int i=swappath_len-1; i >= 0; --i) if (isspace(swappath[i]))
+  for (int i=swappath_len-1; i >= 0; --i) if (isspace((unsigned char)swappath[i]))
   {
     logm(LOG_ERR, "Not supported: swap path contains whitespace");
     return false;
@@ -189,28 +192,30 @@ bool to_swapdir(void)
 
 /// Configure permissions and attributes correctly on the swap directory
 bool swapdir_config(void) {
-  int fd = open(swappath, O_RDONLY);
+  int fd = open(swappath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
   if (fd < 0) {
     log_perr(LOG_ERR, "Unable to open swap directory", errno);
-	return false;
+    return false;
   }
   struct stat swapdirstat;
-  mode_t mode = S_IFDIR | S_IRUSR | S_IWUSR | S_IXUSR;
+  const mode_t mode = S_IRUSR | S_IWUSR | S_IXUSR;
   if (fstat(fd, &swapdirstat) < 0)
   {
     log_perr(LOG_ERR, "Unable to stat swap directory", errno);
+    close(fd);
     return false;
   }
-  if (swapdirstat.st_mode != mode)
+  if ((swapdirstat.st_mode & 07777) != 0700)
   {
     logm(LOG_WARNING, "Swap directory permissions wrong, fixing");
     if (verbose)
     {
-      logm(LOG_DEBUG, "Actual: %o\nExpected: %o", swapdirstat.st_mode, mode);
+      logm(LOG_DEBUG, "Actual: %o\nExpected: %o", swapdirstat.st_mode & 07777, mode);
     }
-    if (chmod(swappath, mode) < 0)
+    if (fchmod(fd, mode) < 0)
     {
       log_perr(LOG_ERR, "Unable to change swap directory permissions", errno);
+      close(fd);
       return false;
     }
   }
@@ -225,6 +230,7 @@ bool swapdir_config(void) {
       log_perr(LOG_NOTICE, "Unable to get swap path attributes, "
 			"may not be able to create swap files", errno);
     }
+    close(fd);
     return true;
   }
 
@@ -260,6 +266,7 @@ bool swapdir_config(void) {
 			  "may not be able to create swap files", errno);
     }
   }
+  close(fd);
   return true;
 }
 
@@ -289,6 +296,12 @@ static struct Swapfile swapfiles[MAX_SWAPFILES+1];
 
 /// Have we been able to verify that /proc/swaps is in the expected format?
 static bool proc_swaps_read_ok = false;
+
+/// Cache: when was /proc/swaps last read?
+static time_t proc_swaps_last_read = (time_t)-1;
+
+/// Cache validity window (seconds). Avoids re-reading within same tick.
+#define PROC_SWAPS_CACHE_TTL 1
 
 /// Can we allocate swapfiles using posix_allocate on this filesystem?
 static bool pfalloc_ok = true;
@@ -385,10 +398,18 @@ memsize_t swapfs_size(void)
  */
 static bool enable_swapfile(const char file[])
 {
-  runcommand("mkswap", file);
+  if (unlikely(runcommand("/sbin/mkswap", file) != 0))
+  {
+    logm(LOG_ERR, "Could not format swapfile '%s' with mkswap", file);
+    return false;
+  }
   const bool ok = (swapon(file, 0) == 0);
   if (unlikely(!ok))
-    log_perr_str(LOG_ERR, "Could not enable swapfile", file, errno);
+  {
+    const int err = errno;
+    log_perr_str(LOG_ERR, "Could not enable swapfile", file, err);
+    errno = err;
+  }
   return ok;
 }
 
@@ -426,18 +447,18 @@ static memsize_t write_data(int fd, memsize_t bytes, bool persevere)
   memset(localbuf, 0, sizeof(localbuf));
 
   memsize_t written = 0;
-  ssize_t block;
 
-  // Main writing loop.  Repeat until we've written all bytes, or until we fail.
-  // EINTR is not considered a failure if we've been told to persevere.
   do
   {
-    block = write(fd, localbuf, MIN(sizeof(localbuf),bytes-written));
+    const ssize_t block = write(fd, localbuf, MIN(sizeof(localbuf),bytes-written));
+    if (block < 0)
+    {
+      if (errno == EINTR && persevere) continue;
+      break;
+    }
     written += block;
   }
-  while ((written < bytes) && (block >= 0 || (errno == EINTR && persevere)));
-
-  // Byte count may end up a little low if write() returns -1.  That's okay.
+  while (written < bytes);
 
   return written;
 }
@@ -514,8 +535,15 @@ static memsize_t make_swapfile(const char file[], memsize_t size)
   {
     size = 0;
     unlink(file);
+    close(fd);
+    return 0;
   }
-  close(fd);
+  if (unlikely(close(fd) != 0))
+  {
+    log_perr_str(LOG_ERR, "Error closing swapfile", file, errno);
+    unlink(file);
+    return 0;
+  }
 
   return size;
 }
@@ -524,7 +552,7 @@ static memsize_t make_swapfile(const char file[], memsize_t size)
 /// Information about a swapfile
 struct swapfile_info
 {
-  char name[PATH_MAX];
+  char name[PATH_MAX + 1];
   int seqno;
   memsize_t size;
   memsize_t used;
@@ -579,16 +607,19 @@ bool activate_old_swaps(void)
       if (!quiet) logm(LOG_INFO, "Found old swapfile '%d'", seqno);
 #endif
       const memsize_t size = filesize(d->d_name);
-      if (likely(size > min_swapsize && enable_swapfile(d->d_name)))
+      if (likely(size >= min_swapsize))
       {
-	swapfiles[seqno].size = size;
-      }
-      else
-      {
+        if (swapon(d->d_name, 0) == 0 || errno == EBUSY)
+        {
+	  swapfiles[seqno].size = size;
+        }
+        else
+        {
 #ifndef NO_CONFIG
-	if (!quiet) logm(LOG_NOTICE, "Deleting unusable swapfile '%d'", seqno);
+	  if (!quiet) logm(LOG_NOTICE, "Deleting unusable swapfile '%d'", seqno);
 #endif
-	unlink(d->d_name);
+	  unlink(d->d_name);
+        }
       }
     }
   }
@@ -630,94 +661,107 @@ static bool check_proc_swaps_header(const char buf[])
  * Returns false if no more swapfile descriptions were found; in that case,
  * result will contain garbage.  Check ferror(fp) to distinguish eof from error.
  */
+static bool parse_swapfile_line(const char *line, struct swapfile_info *result)
+{
+  char type[101];
+  char c;
+  const int x = sscanf(line,
+      "%"PMS"s %100s %lld %lld %c",
+      result->name,
+      type,
+      &result->size,
+      &result->used,
+      &c);
+  if (unlikely(x < 5) && likely(line[0]))
+  {
+    if (!check_proc_swaps_header(line))
+    {
+      logm(LOG_ERR, "Parse error in /proc/swaps: '%s'", line);
+      return false;
+    }
+    result->name[0] = '\0';
+    return true;
+  }
+
+  result->size *= KILO;
+  result->used *= KILO;
+
+  if (strcmp(type, "file") != 0 ||
+      strncmp(result->name, swappath, swappath_len) != 0)
+  {
+    result->name[0] = '\0';
+  }
+
+  return true;
+}
+
+#ifndef NO_CONFIG
+static void log_swapfile_discrepancy(struct swapfile_info *inf)
+{
+  const int seqno = inf->seqno;
+
+  if (unlikely(!swapfiles[seqno].size))
+  {
+    if (!quiet) logm(LOG_NOTICE, "Detected swapfile '%d'", seqno);
+    return;
+  }
+
+  if (unlikely(swapfiles[seqno].size != inf->size))
+  {
+    const memsize_t expected = swapfiles[seqno].size,
+                    found = inf->size;
+
+    if (unlikely(swapfiles[seqno].observed_in_wild))
+      log_discrep(LOG_NOTICE,"size changed",seqno,expected,found);
+    else if (unlikely(found > expected))
+      log_discrep(LOG_INFO,"larger than expected",seqno,expected,found);
+    else if (!quiet && unlikely(found+2*getpagesize() < expected))
+      log_discrep(LOG_INFO,"smaller than expected",seqno,expected,found);
+  }
+  if (!quiet && unlikely(inf->used > inf->size))
+    log_discrep(LOG_NOTICE,"usage exceeds size",seqno,inf->used,inf->size);
+}
+#endif
+
+static bool is_ours(struct swapfile_info *inf)
+{
+  return inf->name[0] != '\0' &&
+      inf->name[swappath_len] == '/' &&
+      valid_swapfile(inf->name+swappath_len+1, &inf->seqno);
+}
+
+static void update_swapfile_status(struct swapfile_info *inf)
+{
+  const int seqno = inf->seqno;
+
+  if (unlikely(!swapfiles[seqno].size))
+  {
+#ifndef NO_CONFIG
+    log_swapfile_discrepancy(inf);
+#endif
+    swapfiles[seqno].created = runclock;
+  }
+#ifndef NO_CONFIG
+  else
+  {
+    log_swapfile_discrepancy(inf);
+  }
+#endif
+
+  swapfiles[seqno].size = inf->size;
+  swapfiles[seqno].used = inf->used;
+  swapfiles[seqno].observed_in_wild = true;
+}
+
 static bool get_swapfile_status(FILE *fp, struct swapfile_info *result)
 {
   while (fgets(localbuf, sizeof(localbuf), fp))
   {
-    char type[100];
-    char c;
-    const int x=sscanf(localbuf,
-	"%"PMS"s %100s %lld %lld %c",
-	result->name,
-	type,
-	&result->size,
-	&result->used,
-	&c);
-    if (unlikely(x < 5) && likely(localbuf[0]))
+    if (!parse_swapfile_line(localbuf, result)) return false;
+
+    if (is_ours(result))
     {
-      /* Nasty special case: if /proc/swaps is nonempty, it should have a header
-       * line of a fixed format that we'd like to check.  Unfortunately, some
-       * kernels including at least 2.6.10 (and who knows how many else) have a
-       * bug that means the line may disappear if the oldest swap is disabled
-       * while newer ones remain active.
-       *
-       * Also, looking at the kernel code, it seems unlikely that this can be
-       * fixed cleanly without a vfs interface change.  Since we're working
-       * around that bug here without giving up on our chance to verify the
-       * file's format entirely, we may as well take the possibility into
-       * account that an attempted kernel fix could occasionally put the header
-       * line in the wrong place--i.e., not at the top of /proc/swaps but
-       * somewhere further down.
-       */
-      if (!check_proc_swaps_header(localbuf))
-      {
-        logm(LOG_ERR, "Parse error in /proc/swaps: '%s'", localbuf);
-        return false;
-      }
-    }
-
-    // /proc/swaps appears to report sizes in 1 KB blocks
-    result->size *= KILO;
-    result->used *= KILO;
-
-    if (likely(strcmp(type, "file") == 0) &&
-	likely(strncmp(result->name, swappath, swappath_len) == 0) &&
-	likely(result->name[swappath_len] == '/') &&
-	likely(valid_swapfile(result->name+swappath_len+1, &result->seqno)))
-    {
-      // Found what looks to be one of our swapfiles.  Update our list.
-      if (unlikely(!swapfiles[result->seqno].size))
-      {
-	// We didn't know about this swapfile yet.  Adopt it.
-#ifndef NO_CONFIG
-	if (!quiet) logm(LOG_NOTICE, "Detected swapfile '%d'", result->seqno);
-#endif
-	swapfiles[result->seqno].created = runclock;
-      }
-#ifndef NO_CONFIG
-      else if (unlikely(swapfiles[result->seqno].size != result->size))
-      {
-	// Size wasn't exactly what we expected.  This is not unusual; there are
-	// likely to be a few pages of overhead.
-	const memsize_t expected = swapfiles[result->seqno].size,
-	      		found = result->size;
-
-	if (unlikely(swapfiles[result->seqno].observed_in_wild))
-	  log_discrep(LOG_NOTICE,"size changed",result->seqno,expected,found);
-	else if (unlikely(found > expected))
-	  log_discrep(LOG_INFO,
-	      "larger than expected",
-	      result->seqno,
-	      expected,
-	      found);
-	else if (!quiet && unlikely(found+2*getpagesize() < expected))
-	  log_discrep(LOG_INFO,
-	      "smaller than expected",
-	      result->seqno,
-	      expected,
-	      found);
-      }
-      if (!quiet && unlikely(result->used > result->size))
-	log_discrep(LOG_NOTICE,
-	    "usage exceeds size",
-	    result->seqno,
-	    result->used,
-	    result->size);
-#endif
-
-      swapfiles[result->seqno].size = result->size;
-      swapfiles[result->seqno].used = result->used;
-      swapfiles[result->seqno].observed_in_wild = true;
+      update_swapfile_status(result);
       return true;
     }
   }
@@ -734,6 +778,8 @@ bool proc_swaps_parsed(void)
 /// Read /proc/swaps and set up swapfiles[] accordingly.  Clobbers localbuf.
 bool read_proc_swaps(void)
 {
+  if (runclock == proc_swaps_last_read) return true;
+
   FILE *const fp = open_proc_swaps();
   if (unlikely(!fp)) return false;
 
@@ -744,10 +790,11 @@ bool read_proc_swaps(void)
   const bool result = !ferror(fp);
   fclose(fp);
 
-  // Scratch from swapfiles[] any swapfiles that were deactivated from outside
   for (int i=0; i<MAX_SWAPFILES; ++i)
     if (unlikely(swapfiles[i].size && !swapfiles[i].observed_in_wild))
       swapfiles[i].size = 0;
+
+  if (result) proc_swaps_last_read = runclock;
 
   return result;
 }
@@ -779,17 +826,17 @@ static bool retire_swapfile(int file)
 #ifndef NO_CONFIG
   int fd = -1;
   if (paranoid)
+  {
     fd = open(namebuf, O_WRONLY|O_LARGEFILE|O_NOFOLLOW);
+    if (fd != -1)
+    {
+      write_data(fd, swapfiles[file].size, true);
+      close(fd);
+    }
+  }
 #endif
 
   unlink(namebuf);
-
-#ifndef NO_CONFIG
-  if (fd != -1) {
-    write_data(fd, swapfiles[file].size, true);
-    close(fd);
-  }
-#endif
 
   swapfiles[file].size = 0;
   return true;
@@ -807,16 +854,30 @@ static bool retirable(int file, memsize_t maxsize)
 
 
 /// Find a file to retire, or return MAX_SWAPFILES if none available
-/** Policy is to offer the largest swapfile that is not bigger than target.
+/** Policy: prefer the swapfile with the least used pages (fastest swapoff).
+ * Tie-breaker: when used pages are equal, prefer the larger file (frees more
+ * disk space for the same swapoff cost).
  */
 static int find_retirable(memsize_t target)
 {
   if (!read_proc_swaps()) return MAX_SWAPFILES;
   int best=MAX_SWAPFILES;
+  memsize_t best_used = LLONG_MAX;
   assert(!swapfiles[best].size);
   for (int i=0; i<MAX_SWAPFILES; ++i)
-    if (retirable(i, target) && swapfiles[i].size >= swapfiles[best].size)
+  {
+    if (!retirable(i, target)) continue;
+    if (best == MAX_SWAPFILES || swapfiles[i].used < best_used)
+    {
       best = i;
+      best_used = swapfiles[i].used;
+    }
+    else if (swapfiles[i].used == best_used &&
+             swapfiles[i].size > swapfiles[best].size)
+    {
+      best = i;
+    }
+  }
   return best;
 }
 
@@ -851,42 +912,45 @@ bool alloc_swapfile(memsize_t size)
    * two.
    */
   size = trunc_to_page(size) + 2*getpagesize();
-  const int newswap = find_free(sequence_number);
-  if (unlikely(swapfiles[newswap].size)) return false;	// No free slot, sorry!
 
-  if (unlikely(size > swapfs_free())) return false;	// Not enough disk space
-
-  // We can allocate another swapfile.  Great.
-#ifndef NO_CONFIG
-  if (!quiet) logm(LOG_NOTICE, "Allocating swapfile '%d'", newswap);
-#endif
-  char file[30];
-  snprintf(file, sizeof(file), "%d", newswap);
-  swapfiles[newswap].size = make_swapfile(file, size);
-  if (unlikely(!swapfiles[newswap].size)) return false;
-
-  if (unlikely(!enable_swapfile(file)))
+  for (;;)
   {
+    const int newswap = find_free(sequence_number);
+    if (unlikely(swapfiles[newswap].size)) return false;
+
+    if (unlikely(size > swapfs_free())) return false;
+
+#ifndef NO_CONFIG
+    if (!quiet) logm(LOG_NOTICE, "Allocating swapfile '%d'", newswap);
+#endif
+    char file[30];
+    snprintf(file, sizeof(file), "%d", newswap);
+    swapfiles[newswap].size = make_swapfile(file, size);
+    if (unlikely(!swapfiles[newswap].size)) return false;
+
+    if (likely(enable_swapfile(file)))
+    {
+      sequence_number = inc_swapno(sequence_number);
+      return true;
+    }
+
+    const int err = errno;
     unlink(file);
     swapfiles[newswap].size = 0;
-    if (pfalloc_ok && errno == EINVAL)
+
+    if (pfalloc_ok && err == EINVAL)
     {
       logm(LOG_NOTICE, "Quick swapfile creation disabled.");
-      // If we get EINVAL, then we can't actually use posix_fallocate
       pfalloc_ok = false;
-      // Try again
-      return alloc_swapfile(size-2*getpagesize());
+      size -= 2*getpagesize();
+      memsize_t rounded = trunc_to_page(size);
+      if (rounded < min_swapsize) return false;
+      continue;
     }
-    else
-    {
-      request_diet();
-      return false;
-    }
+
+    request_diet();
+    return false;
   }
-
-  sequence_number = inc_swapno(sequence_number);
-
-  return true;
 }
 
 

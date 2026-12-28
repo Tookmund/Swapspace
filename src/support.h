@@ -36,16 +36,12 @@ int swapon(const char path[], int flags);
 int swapoff(const char path[]);
 #endif
 
-/// Run given shell command with given argument.  Clobbers localbuf.
-/** A convenient front-end for system(), this composes a command line consisting
- * of a command followed by a single argument (which will be quoted).
- * @return -1 on failure to execute (check errno), or the command's return
- * value.
+/// Run given command with given argument directly via fork/exec.
+/** Executes a command with a single argument without invoking a shell.
+ * @return -1 on failure to execute (check errno), or the command's exit
+ * status.
  */
 int runcommand(const char cmd[], const char arg[]);
-
-/// Same as above, but with a controllable format string for more complex commands
-int runcommandformat(const char format[], const char cmd[], const char arg[]);
 
 #define INTERNAL_STRINGIFY(VALUE) #VALUE
 #define STRINGIFY(VALUE) INTERNAL_STRINGIFY(VALUE)

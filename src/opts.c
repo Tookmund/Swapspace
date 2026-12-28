@@ -52,9 +52,11 @@ static const char copyright[] = "\n"
 
 #ifndef NO_CONFIG
 static char configfile[PATH_MAX] = ETCPREFIX"/swapspace.conf";
+static bool configfile_explicit = false;
 
 static char *set_configfile(long long dummy)
 {
+  configfile_explicit = true;
   return configfile;
 }
 
@@ -155,7 +157,8 @@ static bool options_okay(void)
       return false;
     }
   }
-  localbuf[(unsigned char)options[0].shortopt] = true;
+  bool seen[128] = { false };
+  seen[(unsigned char)options[0].shortopt] = true;
   for (int i=1; i<num_opts; ++i)
   {
     if (strcmp(options[i-1].name,options[i].name) >= 0)
@@ -166,7 +169,7 @@ static bool options_okay(void)
 	  options[i].name);
       return false;
     }
-    if (localbuf[(unsigned char)options[i].shortopt])
+    if (seen[(unsigned char)options[i].shortopt])
     {
       fprintf(stderr,
 	  "Option %s re-uses shortopt '%c'\n",
@@ -174,12 +177,13 @@ static bool options_okay(void)
 	  options[i].shortopt);
       return false;
     }
+    seen[(unsigned char)options[i].shortopt] = true;
   }
   return true;
 }
 #endif	// NO_DEBUG
 
-static const char *argproto(int opt, bool shortopt)
+static const char *argproto(size_t opt, bool shortopt)
 {
   const char *result = "";
   switch (options[opt].argtype)
@@ -198,13 +202,13 @@ static char *set_help(long long dummy)
       "Options are:");
 
   size_t longestopt = 1;
-  for (int i=0; i < sizeof(options)/sizeof(*options); ++i)
+  for (size_t i=0; i < sizeof(options)/sizeof(*options); ++i)
   {
     size_t len = strlen(options[i].name);
     if (len > longestopt) longestopt = len;
   }
 
-  for (int i=0; i < sizeof(options)/sizeof(*options); ++i)
+  for (size_t i=0; i < sizeof(options)/sizeof(*options); ++i)
   {
     static const char pad[] = "   ";
     const char *const pt = argproto(i, true);
@@ -300,29 +304,52 @@ static bool handle_configitem(const char keyword[], const char *value)
     else
     {
       char *endptr;
+      errno = 0;
       numarg = strtoll(value, &endptr, 0);
-
-      if (*endptr) switch (tolower(*endptr++))
+      if (errno == ERANGE)
       {
-      case 'k': numarg *= KILO; break;
-      case 'm': numarg *= MEGA; break;
-      case 'g': numarg *= GIGA; break;
-      case 't': numarg *= TERA; break;
-      default: err = "invalid unit letter";
+        err = "numeric value out of range";
       }
-
-      if (*endptr) err = "invalid numeric argument";
-      else if (numarg < opt->min) switch (opt->min)
+      else if (endptr == value)
       {
-      case 0:	err = "argument may not be negative";		break;
-      case 1:	err = "argument must be greater than zero";	break;
-      default:	err = "given value too small";			break;
+        err = "invalid numeric argument";
       }
-      else if (numarg > opt->max) err = "given value too large";
+      else
+      {
+        long long mult = 1;
+        if (*endptr) switch (tolower((unsigned char)*endptr++))
+        {
+        case 'k': mult = KILO; break;
+        case 'm': mult = MEGA; break;
+        case 'g': mult = GIGA; break;
+        case 't': mult = TERA; break;
+        default: err = "invalid unit letter";
+        }
+
+        if (!err && mult > 1)
+        {
+          if (numarg > LLONG_MAX / mult || numarg < LLONG_MIN / mult)
+            err = "numeric value out of range";
+          else
+            numarg *= mult;
+        }
+
+        if (!err)
+        {
+          if (*endptr) err = "invalid numeric argument";
+          else if (numarg < opt->min) switch (opt->min)
+          {
+          case 0:	err = "argument may not be negative";		break;
+          case 1:	err = "argument must be greater than zero";	break;
+          default:	err = "given value too small";			break;
+          }
+          else if (numarg > opt->max) err = "given value too large";
+        }
+      }
     }
     break;
   case at_str:
-    if (arglen > opt->max) err = "string too long";
+    if (arglen >= (size_t)opt->max) err = "string too long";
     break;
   }
   else if (opt->argtype == at_num || (opt->argtype == at_str && opt->min))
@@ -332,7 +359,7 @@ static bool handle_configitem(const char keyword[], const char *value)
   if (err) return value_error(keyword, err);
 
   char *const strdest = opt->setter(numarg);
-  if (strdest && value) strcpy(strdest, value);
+  if (strdest && value) snprintf(strdest, (size_t)opt->max, "%s", value);
 
   return true;
 }
@@ -344,8 +371,7 @@ static bool read_config(void)
   if (!fp)
   {
     const int err = errno;
-    const bool nofile = (err == ENOENT);
-    // TODO: It's also an error if nofile and -c option used
+    const bool nofile = (err == ENOENT) && !configfile_explicit;
     if (!nofile) perror("Could not open configuration file");
     else if (!quiet) fputs("Using default configuration\n",stderr);
     return nofile;
@@ -358,19 +384,28 @@ static bool read_config(void)
     for (j=0; localbuf[j] && localbuf[j] != '#'; ++j);
     localbuf[j] = '\0';
 
-    char key[100], val[PATH_MAX], dummy[2];
+    char key[101], val[PATH_MAX + 1], dummy[2];
     // TODO: Check that quotes are closed properly
     if (sscanf(localbuf," %100[a-z_] = \"%"PMS"[^\"]\" %1s",key,val,dummy)==2 ||
 	sscanf(localbuf," %100[a-z_] = %"PMS"s %1s",key,val,dummy) == 2)
     {
-      if (!handle_configitem(key, val)) return false;
+      if (!handle_configitem(key, val))
+      {
+        fclose(fp);
+        return false;
+      }
     }
     else if (sscanf(localbuf," %100[a-z_] %1s",key,dummy) == 1)
     {
-      if (!handle_configitem(key, NULL)) return false;
+      if (!handle_configitem(key, NULL))
+      {
+        fclose(fp);
+        return false;
+      }
     }
     else if (sscanf(localbuf," %1s",dummy) > 0)
     {
+      fclose(fp);
       return config_error("syntax error");
     }
   }
@@ -378,9 +413,11 @@ static bool read_config(void)
   if (ferror(fp))
   {
     perror("Error reading configuration file");
+    fclose(fp);
     return false;
   }
 
+  fclose(fp);
   return true;
 }
 
@@ -388,6 +425,7 @@ static bool read_config(void)
 /// Parse command line.  Clobbers localbuf.
 static bool read_cmdline(int argc, char *argv[])
 {
+  if (argc <= 0) return true;
   assert(argv[argc-1]);
   assert(!argv[argc]);
 
@@ -407,7 +445,7 @@ static bool read_cmdline(int argc, char *argv[])
     {
       // Long option name (starting with double dash)
       optname = argv[i]+2;
-      if (!optname[0] || !isalpha(optname[0]))
+      if (!optname[0] || !isalpha((unsigned char)optname[0]))
       {
 	fprintf(stderr, "Illegal argument: %s\n", argv[i]);
 	return false;
@@ -431,7 +469,7 @@ static bool read_cmdline(int argc, char *argv[])
     else
     {
       // Short option name (starting with single dash)
-      int j;
+      size_t j;
       for (j=0;
 	   j<sizeof(options)/sizeof(*options) && options[j].shortopt != o;
 	   ++j);
@@ -445,7 +483,7 @@ static bool read_cmdline(int argc, char *argv[])
       if (argv[i][2]) nextarg = argv[i] + 2;
     }
 
-    if (!nextarg && argv[i+1] && (argv[i+1][0]!='-'||isdigit(argv[i+1][1])))
+    if (!nextarg && argv[i+1] && (argv[i+1][0]!='-'||isdigit((unsigned char)argv[i+1][1])))
     {
       ++i;
       nextarg = argv[i];
@@ -469,7 +507,7 @@ bool configure(int argc, char *argv[])
    * both.
    */
   if (!read_cmdline(argc, argv) || !read_config()) return false;
-  read_cmdline(argc, argv);
+  if (!read_cmdline(argc, argv)) return false;
   
 
 #else

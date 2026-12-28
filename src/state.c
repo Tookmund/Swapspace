@@ -46,11 +46,46 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
 
 /// Minimum cooldown time before returning to "steady state" allocation policy
 static time_t cooldown_time = 600;
+static time_t cooldown_max = 1200;
+static time_t adaptive_cd = 600;
 
-/// Countdown timer for return to "steady state"
 static time_t timer = 0;
 
-static inline void timer_reset(void) { timer = cooldown_time; }
+static time_t last_alloc_tick = 0;
+static time_t last_dealloc_tick = 0;
+static int thrash_count = 0;
+
+static void adaptive_cooldown_update(bool did_alloc, bool did_dealloc)
+{
+  if (did_alloc) last_alloc_tick = runclock;
+  if (did_dealloc) last_dealloc_tick = runclock;
+
+  if (last_alloc_tick > 0 && last_dealloc_tick > 0)
+  {
+    time_t gap = last_alloc_tick > last_dealloc_tick
+        ? last_alloc_tick - last_dealloc_tick
+        : last_dealloc_tick - last_alloc_tick;
+
+    if (gap < adaptive_cd)
+    {
+      thrash_count++;
+      adaptive_cd = adaptive_cd * 3 / 2;
+      if (adaptive_cd > cooldown_max) adaptive_cd = cooldown_max;
+    }
+    else
+    {
+      thrash_count = 0;
+    }
+  }
+
+  if (thrash_count == 0 && adaptive_cd > cooldown_time)
+  {
+    adaptive_cd = adaptive_cd * 2 / 3;
+    if (adaptive_cd < cooldown_time) adaptive_cd = cooldown_time;
+  }
+}
+
+static inline void timer_reset(void) { timer = adaptive_cd; }
 static inline void timer_tick(void) { --timer; }
 static inline bool timer_timeout(void) { return timer <= 0; }
 
@@ -58,6 +93,8 @@ static inline bool timer_timeout(void) { return timer <= 0; }
 char *set_cooldown(long long duration)
 {
   cooldown_time = (time_t)duration;
+  adaptive_cd = cooldown_time;
+  if (cooldown_time > cooldown_max) cooldown_max = cooldown_time;
   timer_reset();
   return NULL;
 }
@@ -85,6 +122,8 @@ static const char *Statenames[] =
 static enum State the_state = st_hungry;
 static bool need_diet = false;
 static memsize_t oldreqbytes = 0;
+static int diet_fail_count = 0;
+#define DIET_BACKOFF_MAX 64
 
 void request_diet(void) { need_diet = true; }
 
@@ -107,65 +146,71 @@ void handle_requirements(void)
     return;
   }
 
+  if (unlikely(check_thrashing()))
+  {
+#ifndef NO_CONFIG
+    if (verbose) logm(LOG_NOTICE, "Thrashing detected, halting allocation");
+#endif
+    if (the_state != st_diet) state_to(st_diet);
+    return;
+  }
+
   const memsize_t reqbytes = memory_target();
+  if (unlikely(reqbytes == MEMSIZE_ERROR)) return;
 #ifndef NO_CONFIG
   if (verbose && reqbytes != oldreqbytes)
-	  logm(LOG_DEBUG,"Required Bytes: %d", reqbytes);
+	  logm(LOG_DEBUG,"Required Bytes: %lld", reqbytes);
 #endif
   timer_tick();
 
+  // Allocation: need more memory and not in diet state
   if (unlikely(reqbytes > 0) && likely(the_state != st_diet))
   {
-    /* In any state except "diet," where allocation is inhibited, a shortage of
-     * memory means we forget what state we're in and jump straight to "hungry"
-     * mode, allocating a new swapfile along the way.  If the allocation fails,
-     * we bail out into "diet" mode next time, on alloc_swapfile()'s request.
-     */
-    if (likely(alloc_swapfile(reqbytes))) state_to(st_hungry);
+    if (likely(alloc_swapfile(reqbytes)))
+    {
+      adaptive_cooldown_update(true, false);
+      state_to(st_hungry);
+    }
+    oldreqbytes = reqbytes;
+    return;
   }
-  else if (unlikely(timer_timeout()))
+
+  // Timeout: timer expired, handle state transition
+  if (unlikely(timer_timeout()))
   {
-    /* All states except "steady" are designed to time out eventually; in every
-     * case that leads back to "steady" so we can make it a general rule that
-     * timeout leads to "steady."
-     * The only other action that accompanies timeout is when timing out of the
-     * "overfed" state, which is where we normally deallocate.
-     */
 #ifndef NO_CONFIG
     if (verbose) logm(LOG_DEBUG,"Timeout");
 #endif
-    if (unlikely(the_state == st_overfed)) free_swapfile(-reqbytes);
+    if (unlikely(the_state == st_overfed))
+    {
+      adaptive_cooldown_update(false, true);
+      free_swapfile(-reqbytes);
+    }
     state_to(st_steady);
+    oldreqbytes = reqbytes;
+    return;
   }
-  else switch (the_state)
+
+  // Per-state logic
+  switch (the_state)
   {
   case st_diet:
-    /* If we overallocated and now find ourselves with more swap space than we
-     * think we need, deallocate it right away.  Don't leave "diet" state just
-     * yet in that case, however, or we may invite thrashing.
-     */
-    if (unlikely(reqbytes < 0)) free_swapfile(-reqbytes);
+    if (unlikely(reqbytes < 0))
+    {
+      free_swapfile(-reqbytes);
+      diet_fail_count = 0;
+    }
+    else if (reqbytes > 0)
+    {
+      if (diet_fail_count < DIET_BACKOFF_MAX) diet_fail_count++;
+    }
     break;
   case st_hungry:
-    /* The "hungry" state can either time out, or allocate more swap space and
-     * loop back to itself, resetting the timer (or if allocation fails, bail
-     * out to "diet").  In other words, all actions for this state have been
-     * handled by the general cases above.
-     */
     break;
   case st_steady:
-    /* If we have more swap space than we need, go to "overfed" state which may
-     * eventually lead to deallocation.
-     */
     if (unlikely(reqbytes < 0)) state_to(st_overfed);
     break;
   case st_overfed:
-    /* There are two ways out of "overfed" state: either we find that we no
-     * longer have more memory than we need, in which case we default back to
-     * steady state; or we time out as per the general case described above,
-     * having had excess swap space for an entire timer period and therefore
-     * deallocating swap space.
-     */
     if (unlikely(reqbytes >= 0)) state_to(st_steady);
     break;
   }
@@ -177,4 +222,10 @@ void dump_state(void)
 {
   logm(LOG_INFO, "state: %s", Statenames[the_state]);
   if (timer > 0) logm(LOG_INFO, "timer: %ld", (long)timer);
+  if (adaptive_cd != cooldown_time)
+    logm(LOG_INFO, "adaptive cooldown: %ld (base: %ld)", (long)adaptive_cd, (long)cooldown_time);
+  if (thrash_count > 0)
+    logm(LOG_INFO, "thrash count: %d", thrash_count);
+  if (diet_fail_count > 0)
+    logm(LOG_INFO, "diet fail count: %d", diet_fail_count);
 }

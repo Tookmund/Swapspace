@@ -22,6 +22,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
 #ifndef SWAPSPACE_MEMORY_H
 #define SWAPSPACE_MEMORY_H
 
+#include <limits.h>
 #include "main.h"
 
 /// Type used for swap sizes and such.  Must be signed.
@@ -39,6 +40,12 @@ typedef long long memsize_t;
 
 /// Check if we can access memory status etc.  Clobbers localbuf.
 bool check_memory_status(void);
+
+/// Check if system is thrashing based on /proc/vmstat swap activity.
+/** Compares pswpin/pswpout deltas to detect excessive swap-in.
+ * @return true if thrashing detected (heavy swap-in, low swap-out)
+ */
+bool check_thrashing(void);
 
 /// Recommend change in available swap space.  Clobbers localbuf.
 /** This is where policy on the total available memory size is formulated.

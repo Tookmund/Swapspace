@@ -24,44 +24,64 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "log.h"
 #include "main.h"
 #include "support.h"
 
 #ifndef HAVE_SWAPON
-/// Replacement function for system function.  Clobbers localbuf.
+/// Replacement function for system function.
 int swapon(const char path[], int flags)
 {
-  return runcommand("/sbin/swapon", path);
+  (void)flags;
+  return runcommand("/sbin/swapon", path) == 0 ? 0 : -1;
 }
 #endif
 
 #ifndef HAVE_SWAPOFF
-/// Replacement function for system function.  Clobbers localbuf.
+/// Replacement function for system function.
 int swapoff(const char path[])
 {
-  return runcommand("/sbin/swapoff", path);
+  return runcommand("/sbin/swapoff", path) == 0 ? 0 : -1;
 }
 #endif
 
 
-int runcommandformat(const char format[], const char cmd[], const char arg[])
-{
-  const size_t bufsz = sizeof(localbuf);
-  if (unlikely(snprintf(localbuf, bufsz, format, cmd, arg) >= bufsz))
-  {
-    errno = E2BIG;
-    return -1;
-  }
-  if (verbose)
-  {
-    logm(LOG_DEBUG, "Running: (%s)", localbuf);
-  }
-  return system(localbuf);
-}
-
 int runcommand(const char cmd[], const char arg[])
 {
-  return runcommandformat("%s '%s'", cmd, arg);
+  if (verbose)
+  {
+    logm(LOG_DEBUG, "Running: (%s %s)", cmd, arg);
+  }
+
+  const pid_t pid = fork();
+  if (pid < 0)
+  {
+    return -1;
+  }
+  if (pid == 0)
+  {
+    char *const argv[] = { (char *)cmd, (char *)arg, NULL };
+    if (strchr(cmd, '/'))
+      execv(cmd, argv);
+    else
+      execvp(cmd, argv);
+    _exit(127);
+  }
+
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0)
+  {
+    if (errno == EINTR) continue;
+    return -1;
+  }
+
+  if (WIFEXITED(status))
+    return WEXITSTATUS(status);
+
+  errno = ECHILD;
+  return -1;
 }
