@@ -8,9 +8,20 @@ Requires=swap.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/sbin/swapspace
+ExecStart=/usr/sbin/swapspace
 Restart=always
 RestartSec=30
+PrivateNetwork=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/swapspace
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_FOWNER
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target
